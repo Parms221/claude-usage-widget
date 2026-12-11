@@ -1,68 +1,91 @@
 package vm
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Parms221/claude-usage-widget/internal/api"
 )
 
+func limitOf(m *Model, kind string) *Limit {
+	for i := range m.Limits {
+		if m.Limits[i].Kind == kind {
+			return &m.Limits[i]
+		}
+	}
+	return nil
+}
+
 func TestBuildFlagsMissingData(t *testing.T) {
-	v := Build(Inputs{Status: "error", StatusMsg: "Límite de consultas · reintento en 5 min"})
-	if v.HasData {
-		t.Error("sin lectura HasData debe ser false para que la pastilla muestre —")
+	m := Build(Inputs{Status: "error", StatusMsg: "Límite de consultas · reintento en 5 min"})
+	if m.HasData || m.Pill.Has {
+		t.Error("sin lectura no hay datos: la pastilla debe mostrar —")
 	}
-	if v.UpdatedAt != "" {
-		t.Errorf("UpdatedAt = %q, sin datos no hay hora que mostrar", v.UpdatedAt)
+	if m.UpdatedAt != "" {
+		t.Errorf("UpdatedAt = %q, sin datos no hay hora que mostrar", m.UpdatedAt)
 	}
-	if v.StatusMsg == "" {
-		t.Error("el mensaje de estado debe llegar a la vista")
+	if m.StatusMsg == "" || m.StatusTitle != "Sin conexión" {
+		t.Errorf("estado = %q / %q", m.StatusTitle, m.StatusMsg)
+	}
+	if len(m.KPIs) != 4 || m.KPIs[0].Value != "—" || m.KPIs[2].Value != "—" {
+		t.Errorf("las tarjetas deben existir aunque no haya datos: %+v", m.KPIs)
 	}
 }
 
 // The timestamp describes the reading, not the render: the view is rebuilt
 // every 30 s while a stale reading can be hours old.
 func TestBuildUpdatedAtComesFromTheReading(t *testing.T) {
-	fetched := time.Now().Add(-3 * time.Hour)
-	reset := time.Now().Add(2 * time.Hour)
-	v := Build(Inputs{
+	now := time.Now()
+	fetched := now.Add(-3 * time.Hour)
+	reset := now.Add(2 * time.Hour)
+	m := Build(Inputs{
+		Now:    now,
 		Status: "stale",
 		Usage: &api.Usage{
 			FiveHour:  &api.Bucket{Utilization: 40, ResetsAt: &reset},
 			FetchedAt: fetched,
 		},
 	})
-	if !v.HasData {
+	if !m.HasData {
 		t.Fatal("con lectura cacheada HasData debe ser true")
 	}
-	if want := fetched.Local().Format("15:04"); v.UpdatedAt != want {
-		t.Errorf("UpdatedAt = %q, quiero %q (hora de la lectura)", v.UpdatedAt, want)
+	if want := fetched.Local().Format("15:04"); m.UpdatedAt != want {
+		t.Errorf("UpdatedAt = %q, quiero %q (hora de la lectura)", m.UpdatedAt, want)
 	}
-	if v.SessionPct != 40 {
-		t.Errorf("SessionPct = %d, la ventana sigue vigente y debe conservarse", v.SessionPct)
+	if m.Pill.Pct != 40 || !m.Pill.Live || m.Pill.Left != "2 h" {
+		t.Errorf("pastilla = %+v, la ventana sigue vigente y debe conservarse", m.Pill)
+	}
+	if m.StatusTitle != "Datos en caché" {
+		t.Errorf("StatusTitle = %q", m.StatusTitle)
 	}
 }
 
 // A cached reading whose window already reset must not keep showing the old
 // percentage — the window rolled over while we could not poll.
 func TestBuildZeroesExpiredWindows(t *testing.T) {
-	past := time.Now().Add(-10 * time.Minute)
-	v := Build(Inputs{
+	now := time.Now()
+	past := now.Add(-10 * time.Minute)
+	m := Build(Inputs{
+		Now:    now,
 		Status: "stale",
 		Usage: &api.Usage{
 			FiveHour:  &api.Bucket{Utilization: 80, ResetsAt: &past},
 			SevenDay:  &api.Bucket{Utilization: 65, ResetsAt: &past},
-			FetchedAt: time.Now().Add(-6 * time.Hour),
+			FetchedAt: now.Add(-6 * time.Hour),
 		},
 	})
-	if v.SessionPct != 0 {
-		t.Errorf("SessionPct = %d, la ventana de 5 h ya venció", v.SessionPct)
+	if m.Pill.Pct != 0 || m.Pill.Live || m.Pill.Left != "" {
+		t.Errorf("pastilla = %+v, la ventana de 5 h ya venció", m.Pill)
 	}
-	if v.WeeklyPct != 0 {
-		t.Errorf("WeeklyPct = %d, la ventana semanal ya venció", v.WeeklyPct)
-	}
-	if v.SessionLive {
-		t.Error("una ventana vencida no puede estar activa")
+	for _, kind := range []string{api.KindSession, api.KindWeeklyAll} {
+		l := limitOf(m, kind)
+		if l == nil {
+			t.Fatalf("falta el límite %s", kind)
+		}
+		if l.Pct != 0 || l.Level != LevelOK || !strings.Contains(l.Reset, "reiniciada") {
+			t.Errorf("%s = %+v, la ventana ya venció", kind, *l)
+		}
 	}
 }
 

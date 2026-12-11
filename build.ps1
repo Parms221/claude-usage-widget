@@ -2,9 +2,15 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-# -unsafeptr=false: los callbacks Win32 (CBT hook / wndproc) convierten
-# uintptr->unsafe.Pointer sobre punteros provistos por el SO; es el patrón
-# estándar y vet lo marca como falso positivo.
+# El manifiesto (app.manifest) viaja dentro del exe a través de
+# rsrc_windows_amd64.syso; sin él Windows no compone la pastilla del taskbar.
+# Si se editó el manifiesto y no se regeneró el objeto, se corta aquí.
+go run ./tools/mkmanifest -check
+if (-not $?) { throw "rsrc_windows_amd64.syso desactualizado: ejecuta 'go run ./tools/mkmanifest'" }
+
+# -unsafeptr=false: los callbacks Win32 (wndproc) y las llamadas COM de
+# Direct2D convierten uintptr->unsafe.Pointer sobre punteros provistos por el
+# SO; es el patrón estándar y vet lo marca como falso positivo.
 go vet -unsafeptr=false ./...
 if (-not $?) { throw "go vet falló" }
 

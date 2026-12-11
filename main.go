@@ -1,13 +1,13 @@
 //go:build windows
 
-// Claude Usage Widget — a Windows 11 taskbar pill + flyout panel showing the
-// live Claude plan usage (5-hour window, weekly limit, per-model breakdown),
-// implemented after the Claude Design mock "Claude Usage Widget.dc.html".
+// Claude Usage Widget — a Windows 11 taskbar pill plus a dashboard showing
+// the live Claude plan usage (5-hour session, weekly limits) and the local
+// Claude Code activity by model, project, session and time. Drawn natively
+// with Direct2D; no browser engine.
 package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"log"
@@ -35,14 +35,19 @@ const (
 	// renewing itself, so every retry is spaced out and grows on repeat.
 	firstBackoff = 5 * time.Minute
 	maxBackoff   = time.Hour
-	// A manual "Actualizar ahora" skips the poll interval but not this floor.
+	// A manual "Actualizar" skips the poll interval but not this floor.
 	manualCooldown = 45 * time.Second
 	// With an idle 5-hour window there is nothing new to read: poll 3x slower.
 	idlePollFactor = 3
 	// The view is rebuilt from memory this often so the countdown, the
 	// "updated at" hint and the retry timer stay honest between fetches.
 	renderInterval = 30 * time.Second
-	maxLogBytes    = 512 * 1024
+	// The local transcripts are re-read this often: quickly while somebody
+	// is looking at the dashboard, lazily otherwise. Only what changed on
+	// disk is parsed, so a pass is cheap.
+	historyOpenInterval = 30 * time.Second
+	historyIdleInterval = 5 * time.Minute
+	maxLogBytes         = 512 * 1024
 )
 
 type app struct {
@@ -50,7 +55,17 @@ type app struct {
 	ui      *ui.UI
 	scanner *history.Scanner
 
-	poke chan struct{}
+	poke     chan struct{} // ask for a plan reading now
+	histPoke chan struct{} // ask for a pass over the transcripts now
+
+	// demo shows synthetic data; offline shows the real local history but
+	// never calls the endpoint. Neither touches the network.
+	demo, offline bool
+	// primary is the normal instance (no -id): the only one allowed to
+	// write the config file and to register itself to start with Windows.
+	primary bool
+
+	statsMu sync.Mutex // serializes recompute
 
 	mu             sync.Mutex
 	usage          *api.Usage
@@ -69,89 +84,210 @@ type app struct {
 func main() {
 	runtime.LockOSThread()
 
-	debug := flag.Bool("debug", false, "habilita DevTools y log detallado")
+	debug := flag.Bool("debug", false, "log detallado")
+	demo := flag.Bool("demo", false, "datos de ejemplo: no lee tu historial ni usa la red")
+	offline := flag.Bool("offline", false, "historial local real, sin consultar el endpoint de uso")
+	id := flag.String("id", "", "identidad de la instancia, para ejecutar una segunda copia junto a la instalada")
+	margin := flag.Int("margin", -1, "sustituye marginX en esta ejecución (px lógicos)")
+	theme := flag.String("theme", "", "sustituye el tema en esta ejecución: auto, light o dark")
+	open := flag.String("open", "", "abre el panel al iniciar en la vista indicada (Resumen, Límites, Modelos…)")
+	scale := flag.Float64("scale", 0, "fuerza la escala de la interfaz (1 = 100 %), para probar el diseño")
 	flag.Parse()
+	if *demo && *id == "" {
+		*id = "demo"
+	}
+	instance, logName := appName, "widget.log"
+	if *id != "" {
+		instance += "-" + *id
+		logName = "widget-" + *id + ".log"
+	}
 
-	if !winutil.EnsureSingleInstance(appName) {
+	if !winutil.EnsureSingleInstance(instance) {
 		// Another copy is already running. Starting the exe again usually
 		// means the user can't see it: ask that copy to show itself instead
 		// of exiting without a trace.
-		ui.NotifyRunning()
+		ui.NotifyRunning(*id)
 		return
 	}
 	winutil.SetDPIAware()
 
-	if f := openLog(config.Dir()); f != nil {
+	if f := openLog(config.Dir(), logName); f != nil {
 		log.SetOutput(f)
 		defer f.Close()
 	}
-	log.Printf("claude-usage-widget iniciando (debug=%v, pid=%d)", *debug, os.Getpid())
+	log.Printf("claude-usage-widget iniciando (pid=%d, id=%q, demo=%v, offline=%v, debug=%v)",
+		os.Getpid(), *id, *demo, *offline, *debug)
 
 	a := &app{
-		cfg:     config.Load(),
-		scanner: history.NewScanner(),
-		poke:    make(chan struct{}, 1),
-		status:  "loading",
+		scanner:  history.NewScanner(),
+		poke:     make(chan struct{}, 1),
+		histPoke: make(chan struct{}, 1),
+		status:   "loading",
+		demo:     *demo,
+		offline:  *offline,
+		primary:  *id == "",
 	}
-	// Show the last known reading right away: while the endpoint is rate
-	// limited a cold start would otherwise sit at 0 % for minutes.
-	if u := cache.Load(config.Dir()); u != nil {
-		a.usage = u
-		a.status = "stale"
-		// Counts as the last attempt: restarting the widget several times in a
-		// row used to fire one request each, which is how the 429 started.
-		a.lastAttempt = u.FetchedAt
-		log.Printf("caché: lectura de %s reutilizada al arrancar", u.FetchedAt.Format("2006-01-02 15:04"))
+	switch {
+	case a.demo:
+		now := time.Now()
+		a.cfg = config.Default()
+		a.usage, a.status = demoUsage(now), "ok"
+		a.scanner.LoadDemo(now)
+	default:
+		a.cfg = config.Load()
+		a.scanner.CachePath = filepath.Join(config.Dir(), "history.cache")
+		// Show the last known reading right away: while the endpoint is rate
+		// limited a cold start would otherwise sit at "—" for minutes.
+		if u := cache.Load(config.Dir()); u != nil {
+			a.usage = u
+			a.status = "stale"
+			// Counts as the last attempt: restarting the widget several times in a
+			// row used to fire one request each, which is how the 429 started.
+			a.lastAttempt = u.FetchedAt
+			log.Printf("caché: lectura de %s reutilizada al arrancar", u.FetchedAt.Format("2006-01-02 15:04"))
+		}
+		// Only for the plan name under the title: a start that reuses the cached
+		// reading (or never polls at all) would otherwise say "Claude" until
+		// the first poll. Every poll loads the credentials again for its token.
+		if creds, err := auth.Load(); err == nil {
+			a.creds = creds
+		}
+		if a.offline {
+			a.status, a.statusMsg = "stale", "Modo sin red: los límites no se actualizan"
+			if a.usage == nil {
+				a.status = "error"
+			}
+		}
+	}
+	if *margin >= 0 {
+		a.cfg.MarginX = *margin
+	}
+	switch *theme {
+	case "auto", "light", "dark":
+		a.cfg.Theme = *theme
 	}
 
+	if *scale >= 0.5 && *scale <= 4 {
+		ui.ForceScale = *scale
+	}
 	u, err := ui.New(a.cfg, ui.Callbacks{
-		// Fires once per window (pill and panel) on every page load, including
-		// a pill recreated by Explorer: repaint from memory, never poll — the
-		// scheduler decides when the endpoint is due.
-		OnReady:      a.pushCurrent,
-		OnRefresh:    a.requestPoll,
+		OnRefresh: func() {
+			a.requestPoll()
+			a.requestHistory()
+		},
 		OnQuit:       func() { a.ui.Quit() },
 		OnEnvChanged: a.pushCurrent,
+		OnPanelShown: a.requestHistory,
 		OnSetTheme: func(mode string) {
+			a.mu.Lock()
 			a.cfg.Theme = mode
-			if err := a.cfg.Save(); err != nil {
-				log.Printf("guardando config: %v", err)
-			}
+			a.mu.Unlock()
+			a.saveConfig()
 			a.pushCurrent()
+		},
+		OnSetRange: func(days int) {
+			a.mu.Lock()
+			a.cfg.RangeDays = config.ClampRange(days, a.cfg.ScanDays)
+			a.mu.Unlock()
+			a.saveConfig()
+			// The aggregates are in memory: a new range is just arithmetic.
+			go a.recompute()
 		},
 		OnSetAutostart: func(enable bool) {
 			go a.applyAutostart(enable)
 		},
-	}, *debug)
+	}, *id)
 	if err != nil {
-		winutil.MsgBox("Claude Usage Widget", err.Error()+
-			"\n\nInstala el runtime de WebView2 (incluido en Windows 11) e inténtalo de nuevo.")
+		log.Printf("ui: %v", err)
+		winutil.MsgBox("Claude Usage Widget", "No se pudo iniciar la interfaz:\n\n"+err.Error())
 		return
 	}
 	a.ui = u
-	log.Printf("ventana creada, acrílico=%v, poll=%ds", u.AcrylicOK(), a.cfg.PollSeconds)
+	log.Printf("ventanas creadas, poll=%ds, historial=%d días", a.cfg.PollSeconds, a.cfg.ScanDays)
+	a.pushCurrent()
 
-	go a.pollLoop()
+	if !a.demo && !a.offline {
+		go a.pollLoop()
+	}
+	go a.historyLoop(*debug)
 	go a.renderLoop()
-	go a.initAutostart()
+	if a.primary {
+		go a.initAutostart()
+		go removeLegacyData()
+	}
 	go func() {
-		// Right after logon the taskbar can still be settling; re-anchor the
-		// windows a few times during the first two minutes.
+		// Right after logon the taskbar can still be settling; re-check the
+		// pill a few times during the first two minutes.
 		for i := 0; i < 12; i++ {
 			time.Sleep(10 * time.Second)
-			a.ui.Remeasure()
+			a.ui.EnsureAttached()
 		}
 	}()
+	if *open != "" {
+		u.OpenPanel(*open)
+	}
 
 	u.Run()
 	log.Printf("saliendo")
 }
 
-// openLog appends to widget.log, rotating it once it grows past maxLogBytes.
+// demoUsage is the plan reading shown in demo mode.
+func demoUsage(now time.Time) *api.Usage {
+	r5 := now.Add(2*time.Hour + 12*time.Minute)
+	r7 := now.Add(3*24*time.Hour + 5*time.Hour)
+	return &api.Usage{
+		FiveHour: &api.Bucket{Utilization: 37, ResetsAt: &r5},
+		SevenDay: &api.Bucket{Utilization: 46, ResetsAt: &r7},
+		Limits: []api.Limit{
+			{Kind: api.KindSession, Percent: 37, ResetsAt: &r5, Active: true},
+			{Kind: api.KindWeeklyAll, Percent: 46, ResetsAt: &r7},
+			{Kind: api.KindWeeklyScoped, Scope: "Fable", Percent: 78, ResetsAt: &r7, AllowancePct: 50, WeeklyPct: 39},
+		},
+		Surfaces: []api.Surface{
+			{Key: "claude_code", Name: "Claude Code", Percent: 81, OfLimit: 37},
+			{Key: "chat", Name: "Chats", Percent: 14, OfLimit: 6},
+			{Key: "cowork", Name: "Cowork", Percent: 5, OfLimit: 3},
+			{Key: "other", Name: "Other", Percent: 0, OfLimit: 0},
+		},
+		WarnAt:     75,
+		CriticalAt: 90,
+		FetchedAt:  now,
+	}
+}
+
+// saveConfig persists the preferences. Only the primary instance writes: a
+// demo or development copy must not change what the installed widget reads.
+func (a *app) saveConfig() {
+	if !a.primary {
+		return
+	}
+	a.mu.Lock()
+	err := a.cfg.Save()
+	a.mu.Unlock()
+	if err != nil {
+		log.Printf("guardando config: %v", err)
+	}
+}
+
+// removeLegacyData deletes the browser profile the WebView2-based versions
+// kept next to the config. Nothing reads it any more and it only takes space.
+func removeLegacyData() {
+	dir := filepath.Join(config.Dir(), "webview-data")
+	if _, err := os.Stat(dir); err != nil {
+		return
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		log.Printf("limpieza: no se pudo borrar %s: %v", dir, err)
+		return
+	}
+	log.Printf("limpieza: perfil de WebView2 de versiones anteriores eliminado (%s)", dir)
+}
+
+// openLog appends to the log file, rotating it once it grows past maxLogBytes.
 // Appending (instead of truncating on every start) keeps the history across
 // restarts — the only way to diagnose something that happened hours ago.
-func openLog(dir string) *os.File {
-	p := filepath.Join(dir, "widget.log")
+func openLog(dir, name string) *os.File {
+	p := filepath.Join(dir, name)
 	if fi, err := os.Stat(p); err == nil && fi.Size() > maxLogBytes {
 		_ = os.Remove(p + ".1")
 		_ = os.Rename(p, p+".1")
@@ -187,6 +323,10 @@ func (a *app) initAutostart() {
 
 // applyAutostart creates or deletes the logon task off the UI thread.
 func (a *app) applyAutostart(enable bool) {
+	if !a.primary {
+		log.Printf("autostart: ignorado en una instancia secundaria")
+		return
+	}
 	var err error
 	if enable {
 		var exe string
@@ -213,6 +353,72 @@ func (a *app) requestPoll() {
 	case a.poke <- struct{}{}:
 	default:
 	}
+}
+
+func (a *app) requestHistory() {
+	select {
+	case a.histPoke <- struct{}{}:
+	default:
+	}
+}
+
+// historyLoop owns the passes over the local transcripts.
+func (a *app) historyLoop(debug bool) {
+	for first := true; ; first = false {
+		start := time.Now()
+		changed, err := a.scanner.Refresh(a.cfg.ScanDays)
+		if err != nil {
+			log.Printf("historial: %v", err)
+		}
+		if first || debug {
+			log.Printf("historial: %d archivos leídos en %v", changed, time.Since(start).Round(time.Millisecond))
+		}
+		if debug {
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			log.Printf("memoria: heap en uso %.1f MB, reservado al SO %.1f MB, %d GC", float64(ms.HeapAlloc)/(1<<20), float64(ms.Sys)/(1<<20), ms.NumGC)
+		}
+		a.recompute()
+
+		wait := historyIdleInterval
+		if a.ui != nil && a.ui.PanelOpen() {
+			wait = historyOpenInterval
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-a.histPoke:
+			t.Stop()
+		}
+	}
+}
+
+// recompute derives the statistics of the selected range from the aggregates
+// in memory and redraws.
+func (a *app) recompute() {
+	// One at a time: two range changes in a row must not finish out of order
+	// and leave the older range on screen.
+	a.statsMu.Lock()
+	defer a.statsMu.Unlock()
+
+	now := time.Now()
+	a.mu.Lock()
+	q := history.Query{Now: now, Days: a.cfg.RangeDays, WeekStart: weekStart(a.usage, now)}
+	a.mu.Unlock()
+	st := a.scanner.Stats(q)
+	a.mu.Lock()
+	a.hist = st
+	a.mu.Unlock()
+	a.pushCurrent()
+}
+
+// weekStart is when the plan week in course began: seven days before its
+// reset. Without a usable reading it falls back to the last seven days.
+func weekStart(u *api.Usage, now time.Time) time.Time {
+	if u != nil && u.SevenDay != nil && u.SevenDay.ResetsAt != nil && u.SevenDay.ResetsAt.After(now) {
+		return u.SevenDay.ResetsAt.AddDate(0, 0, -7)
+	}
+	return now.AddDate(0, 0, -7)
 }
 
 // pollLoop owns every call to the usage endpoint. The next attempt is always
@@ -286,8 +492,8 @@ func (a *app) manualWait() time.Duration {
 	return time.Until(a.lastAttempt.Add(manualCooldown))
 }
 
-// gather fetches credentials, live usage and local history, then pushes the
-// refreshed view-model. Runs on the poll goroutine only.
+// gather fetches credentials and the live plan usage, then pushes the
+// refreshed model. Runs on the poll goroutine only.
 func (a *app) gather(manual bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -324,21 +530,9 @@ func (a *app) gather(manual bool) {
 		log.Printf("caché: %v", err)
 	}
 
-	weekStart := time.Now().AddDate(0, 0, -7)
-	if usage.SevenDay != nil && usage.SevenDay.ResetsAt != nil {
-		weekStart = usage.SevenDay.ResetsAt.AddDate(0, 0, -7)
-	}
-	hist, err := a.scanner.Scan(weekStart, a.cfg.HistoryDays)
-	if err != nil {
-		log.Printf("historial: %v", err)
-	}
-
 	a.mu.Lock()
 	a.creds = creds
 	a.usage = usage
-	if hist != nil {
-		a.hist = hist
-	}
 	a.status = "ok"
 	a.statusMsg = ""
 	a.rateLimited = false
@@ -347,6 +541,8 @@ func (a *app) gather(manual bool) {
 	a.mu.Unlock()
 	log.Printf("uso ok: 5h=%s 7d=%s", pctOf(usage.FiveHour), pctOf(usage.SevenDay))
 	a.pushCurrent()
+	// The plan week may have rolled over: the per-model weekly figures follow it.
+	a.requestHistory()
 }
 
 // handleFetchError turns a failed fetch into a status the panel can show
@@ -481,8 +677,8 @@ func (a *app) setStatus(creds *auth.Credentials, status, msg string) {
 	a.pushCurrent()
 }
 
-// pushCurrent rebuilds the view-model from the last known state and sends it
-// to the page. Safe from any goroutine.
+// pushCurrent rebuilds the model from the last known state and hands it to
+// the UI. Safe from any goroutine.
 func (a *app) pushCurrent() {
 	if a.ui == nil {
 		return
@@ -491,6 +687,9 @@ func (a *app) pushCurrent() {
 	plan := a.cfg.PlanLabel
 	if plan == "" && a.creds != nil {
 		plan = a.creds.PlanLabel()
+	}
+	if plan == "" && a.demo {
+		plan = "Max 20x"
 	}
 	if plan == "" {
 		plan = "Claude"
@@ -510,18 +709,13 @@ func (a *app) pushCurrent() {
 		Plan:      plan,
 		ThemeMode: a.cfg.Theme,
 		LightOS:   winutil.AppsUseLightTheme(),
-		Acrylic:   a.ui.AcrylicOK(),
 		Autostart: a.autostart,
 		Status:    a.status,
 		StatusMsg: msg,
+		RangeDays: a.cfg.RangeDays,
+		Demo:      a.demo,
 	}
 	a.mu.Unlock()
 
-	model := vm.Build(in)
-	data, err := json.Marshal(model)
-	if err != nil {
-		log.Printf("vm: %v", err)
-		return
-	}
-	a.ui.Push(string(data), model.Theme == "dark")
+	a.ui.Push(vm.Build(in))
 }

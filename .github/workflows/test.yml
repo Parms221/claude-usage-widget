@@ -40,9 +40,9 @@ jobs:
             exit 1
           fi
 
-      # -unsafeptr=false: los callbacks Win32 (hook CBT / wndproc) convierten
-      # uintptr→unsafe.Pointer sobre punteros que provee el propio SO; es el
-      # patrón estándar y vet lo marca como falso positivo.
+      # -unsafeptr=false: los callbacks Win32 (wndproc) y las llamadas COM de
+      # Direct2D convierten uintptr→unsafe.Pointer sobre punteros que provee el
+      # propio SO; es el patrón estándar y vet lo marca como falso positivo.
       - name: go vet
         run: go vet -unsafeptr=false ./...
 

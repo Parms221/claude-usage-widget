@@ -6,5 +6,6 @@
 *.sum text eol=lf
 *.yml text eol=lf
 *.md text eol=lf
-*.html text eol=lf
+*.manifest text eol=lf
 *.png binary
+*.syso binary
