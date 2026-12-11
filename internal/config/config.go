@@ -14,15 +14,35 @@ const (
 	DefaultPollSeconds = 300
 	// MinPollSeconds is the floor for a hand-edited config.json.
 	MinPollSeconds = 120
+
+	// The transcripts of the last DefaultScanDays days feed the dashboard.
+	DefaultScanDays = 90
+	MinScanDays     = 8
+	MaxScanDays     = 365
 )
+
+// Ranges are the periods the dashboard offers, in days.
+var Ranges = []int{7, 30, 90}
+
+// ClampRange returns the offered range closest to days that the scan window
+// can still fill (the shortest one when even that is too long).
+func ClampRange(days, scanDays int) int {
+	best := Ranges[0]
+	for _, r := range Ranges {
+		if r <= scanDays && r <= days {
+			best = r
+		}
+	}
+	return best
+}
 
 // Config holds the widget preferences. Every field has a sensible default so a
 // missing or partial config.json never breaks startup.
 type Config struct {
 	// Theme is "auto", "dark" or "light".
 	Theme string `json:"theme"`
-	// OverlayTaskbar floats the pill over the taskbar itself (like the design).
-	// When false the pill sits just above the work area.
+	// OverlayTaskbar puts the pill inside the taskbar. When false it floats
+	// next to the work area instead.
 	OverlayTaskbar bool `json:"overlayTaskbar"`
 	// MarginX is the left offset of the pill/panel in logical pixels.
 	MarginX int `json:"marginX"`
@@ -30,14 +50,14 @@ type Config struct {
 	// limits aggressively (and a 429 keeps renewing itself while you retry),
 	// so anything under MinPollSeconds is clamped.
 	PollSeconds int `json:"pollSeconds"`
-	// HistoryDays controls how far back local JSONL transcripts are scanned
-	// (needed for the streak counter; 7-day stats always use the API window).
-	HistoryDays int `json:"historyDays"`
+	// ScanDays is how far back the local transcripts are read: the longest
+	// range the dashboard can show.
+	ScanDays int `json:"scanDays"`
+	// RangeDays is the range the dashboard opens with (7, 30 or 90).
+	RangeDays int `json:"rangeDays"`
 	// AutoRefreshCLI runs `claude -p .` to let the official CLI refresh an
 	// expired OAuth token (never touches the refresh token ourselves).
 	AutoRefreshCLI bool `json:"autoRefreshCli"`
-	// Acrylic tries the native Windows 11 blur backdrop behind the panel.
-	Acrylic bool `json:"acrylic"`
 	// PlanLabel overrides the plan caption shown in the header.
 	PlanLabel string `json:"planLabel,omitempty"`
 }
@@ -48,9 +68,9 @@ func defaults() Config {
 		OverlayTaskbar: true,
 		MarginX:        16,
 		PollSeconds:    DefaultPollSeconds,
-		HistoryDays:    15,
+		ScanDays:       DefaultScanDays,
+		RangeDays:      30,
 		AutoRefreshCLI: true,
-		Acrylic:        true,
 	}
 }
 
@@ -66,6 +86,12 @@ func Dir() string {
 }
 
 func path() string { return filepath.Join(Dir(), "config.json") }
+
+// Default returns the built-in preferences, without touching the disk.
+func Default() *Config {
+	c := defaults()
+	return &c
+}
 
 // Load reads config.json, filling gaps with defaults. First run writes the
 // default file so users can discover the knobs.
@@ -94,9 +120,13 @@ func decode(data []byte) Config {
 	if cfg.PollSeconds < MinPollSeconds {
 		cfg.PollSeconds = MinPollSeconds
 	}
-	if cfg.HistoryDays < 8 {
-		cfg.HistoryDays = 8
+	if cfg.ScanDays < MinScanDays {
+		cfg.ScanDays = MinScanDays
 	}
+	if cfg.ScanDays > MaxScanDays {
+		cfg.ScanDays = MaxScanDays
+	}
+	cfg.RangeDays = ClampRange(cfg.RangeDays, cfg.ScanDays)
 	if cfg.MarginX < 0 {
 		cfg.MarginX = 0
 	}

@@ -1,8 +1,8 @@
 //go:build windows
 
-// Package winutil contains the raw Win32 plumbing the widget needs:
-// frameless window styling, DWM rounded corners / acrylic backdrop,
-// taskbar geometry, wndproc subclassing, autostart and theme detection.
+// Package winutil contains the raw Win32 plumbing the widget needs: window
+// creation and the message loop, GDI surfaces, DWM styling, taskbar geometry
+// and parenting, autostart and theme detection.
 package winutil
 
 import (
@@ -22,7 +22,6 @@ import (
 var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	dwmapi   = windows.NewLazySystemDLL("dwmapi.dll")
-	shell32  = windows.NewLazySystemDLL("shell32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
 
@@ -32,21 +31,12 @@ var (
 	procGetWindowLongPtrW             = user32.NewProc("GetWindowLongPtrW")
 	procSetWindowLongPtrW             = user32.NewProc("SetWindowLongPtrW")
 	procSetWindowPos                  = user32.NewProc("SetWindowPos")
-	procCallWindowProcW               = user32.NewProc("CallWindowProcW")
-	procSetWindowsHookExW             = user32.NewProc("SetWindowsHookExW")
-	procUnhookWindowsHookEx           = user32.NewProc("UnhookWindowsHookEx")
-	procCallNextHookEx                = user32.NewProc("CallNextHookEx")
 	procDefWindowProcW                = user32.NewProc("DefWindowProcW")
 	procSystemParametersInfoW         = user32.NewProc("SystemParametersInfoW")
 	procSetForegroundWindow           = user32.NewProc("SetForegroundWindow")
 	procShowWindow                    = user32.NewProc("ShowWindow")
 	procDwmSetWindowAttribute         = dwmapi.NewProc("DwmSetWindowAttribute")
-	procDwmExtendFrameIntoClientArea  = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
-	procSHAppBarMessage               = shell32.NewProc("SHAppBarMessage")
 	procCreateMutexW                  = kernel32.NewProc("CreateMutexW")
-	procGetDC                         = user32.NewProc("GetDC")
-	procReleaseDC                     = user32.NewProc("ReleaseDC")
-	procGetPixel                      = gdi32.NewProc("GetPixel")
 	procGetWindowRect                 = user32.NewProc("GetWindowRect")
 	procFindWindowW                   = user32.NewProc("FindWindowW")
 	procSetParent                     = user32.NewProc("SetParent")
@@ -59,7 +49,6 @@ var (
 	procRegisterClassExW              = user32.NewProc("RegisterClassExW")
 	procCreateWindowExW               = user32.NewProc("CreateWindowExW")
 	procDestroyWindow                 = user32.NewProc("DestroyWindow")
-	procSetLayeredWindowAttributes    = user32.NewProc("SetLayeredWindowAttributes")
 	procTrackMouseEvent               = user32.NewProc("TrackMouseEvent")
 	procLoadCursorW                   = user32.NewProc("LoadCursorW")
 	procSetCursor                     = user32.NewProc("SetCursor")
@@ -67,9 +56,8 @@ var (
 )
 
 const (
-	gwlStyle    = ^uintptr(15) // -16
-	gwlExStyle  = ^uintptr(19) // -20
-	gwlpWndProc = ^uintptr(3)  // -4
+	gwlStyle   = ^uintptr(15) // -16
+	gwlExStyle = ^uintptr(19) // -20
 
 	wsPopup       = 0x80000000
 	wsChild       = 0x40000000
@@ -83,6 +71,8 @@ const (
 	wsExToolWindow = 0x00000080
 	wsExTopmost    = 0x00000008
 	wsExAppWindow  = 0x00040000
+	wsExLayered    = 0x00080000
+	wsExNoActivate = 0x08000000
 
 	swpNoSize       = 0x0001
 	swpNoMove       = 0x0002
@@ -91,27 +81,9 @@ const (
 	swpFrameChanged = 0x0020
 	swpShowWindow   = 0x0040
 
-	swShowNoActivate = 4
-
-	// WM_* messages surfaced to the subclass callback.
-	WMActivate      = 0x0006
-	WMSettingChange = 0x001A
-	WMDisplayChange = 0x007E
-	WMDpiChanged    = 0x02E0
-
-	WAInactive = 0
-
-	whCBT           = 5
-	hcbtCreateWnd   = 3
-	dwmwaDarkMode   = 20
-	dwmwaCorners    = 33
-	dwmwaBorder     = 34
-	dwmwaBackdrop   = 38
-	dwmcpRound      = 2
-	dwmColorNone    = 0xFFFFFFFE
-	backdropAcrylic = 3 // DWMSBT_TRANSIENTWINDOW
-
-	abmGetTaskbarPos = 5
+	dwmwaDarkMode = 20
+	dwmwaCorners  = 33
+	dwmcpRound    = 2
 
 	spiGetWorkArea = 0x0030
 )
@@ -123,7 +95,7 @@ func (r Rect) Width() int32  { return r.Right - r.Left }
 func (r Rect) Height() int32 { return r.Bottom - r.Top }
 
 // SetDPIAware opts the process into per-monitor-v2 DPI awareness so window
-// coordinates match physical pixels and WebView2 renders crisp.
+// coordinates match physical pixels and the drawing stays crisp at any scale.
 func SetDPIAware() {
 	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4
 	r, _, _ := procSetProcessDpiAwarenessContext.Call(^uintptr(3))
@@ -155,93 +127,7 @@ func EnsureSingleInstance(name string) bool {
 	return true
 }
 
-// ---- frameless creation hook -------------------------------------------------
-
-var (
-	cbtHook     uintptr
-	cbtCallback uintptr
-	cbtClass    string
-)
-
-// HookFramelessCreation installs a thread-local CBT hook that rewrites the next
-// window of class `className` created on this thread: it becomes a borderless
-// WS_POPUP placed far offscreen, so the library's default framed window never
-// flashes on screen. Call the returned func to remove the hook.
-func HookFramelessCreation(className string) func() {
-	cbtClass = strings.ToLower(className)
-	if cbtCallback == 0 {
-		cbtCallback = syscall.NewCallback(func(code uintptr, wp uintptr, lp uintptr) uintptr {
-			if int32(code) == hcbtCreateWnd {
-				cbt := (*cbtCreateWnd)(unsafe.Pointer(lp))
-				if cbt != nil && cbt.lpcs != nil && cbt.lpcs.style&wsChild == 0 {
-					if matchClassName(cbt.lpcs.lpszClass, cbtClass) {
-						cbt.lpcs.style = int32(-1 << 31) // WS_POPUP, frameless
-						cbt.lpcs.x = -32000
-						cbt.lpcs.y = -32000
-					}
-				}
-			}
-			r, _, _ := procCallNextHookEx.Call(cbtHook, code, wp, lp)
-			return r
-		})
-	}
-	tid := windows.GetCurrentThreadId()
-	h, _, _ := procSetWindowsHookExW.Call(whCBT, cbtCallback, 0, uintptr(tid))
-	cbtHook = h
-	return func() {
-		if cbtHook != 0 {
-			_, _, _ = procUnhookWindowsHookEx.Call(cbtHook)
-			cbtHook = 0
-		}
-	}
-}
-
-type cbtCreateWnd struct {
-	lpcs            *createStructW
-	hwndInsertAfter uintptr
-}
-
-type createStructW struct {
-	lpCreateParams uintptr
-	hInstance      uintptr
-	hMenu          uintptr
-	hwndParent     uintptr
-	cy             int32
-	cx             int32
-	y              int32
-	x              int32
-	style          int32
-	lpszName       *uint16
-	lpszClass      *uint16
-	dwExStyle      uint32
-}
-
-func matchClassName(p *uint16, want string) bool {
-	// The class can be an ATOM (numeric) instead of a string pointer.
-	if uintptr(unsafe.Pointer(p)) <= 0xFFFF || p == nil {
-		return false
-	}
-	return strings.ToLower(windows.UTF16PtrToString(p)) == want
-}
-
 // ---- window styling ------------------------------------------------------------
-
-// MakeWidgetWindow strips any leftover frame styles and marks the window as a
-// topmost tool window (no taskbar button, no alt-tab entry).
-func MakeWidgetWindow(hwnd uintptr) {
-	style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle)
-	style &^= uintptr(wsCaption | wsThickFrame | wsSysMenu | wsMinimizeBox | wsMaximizeBox)
-	style |= uintptr(wsPopup)
-	_, _, _ = procSetWindowLongPtrW.Call(hwnd, gwlStyle, style)
-
-	ex, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
-	ex |= uintptr(wsExToolWindow | wsExTopmost)
-	ex &^= uintptr(wsExAppWindow)
-	_, _, _ = procSetWindowLongPtrW.Call(hwnd, gwlExStyle, ex)
-
-	_, _, _ = procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0,
-		swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
-}
 
 // SetRoundCorners toggles the Win11 rounded window corners. Rounded corners
 // also bring the standard flyout shadow; DONOTROUND removes both, which is
@@ -255,22 +141,6 @@ func SetRoundCorners(hwnd uintptr, round bool) {
 		uintptr(unsafe.Pointer(&pref)), unsafe.Sizeof(pref))
 }
 
-// SetNoActivate marks the window so clicks never steal focus (like taskbar
-// buttons). Mouse input still reaches it.
-func SetNoActivate(hwnd uintptr) {
-	ex, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
-	ex |= 0x08000000 // WS_EX_NOACTIVATE
-	_, _, _ = procSetWindowLongPtrW.Call(hwnd, gwlExStyle, ex)
-}
-
-// HideDWMBorder removes the thin outline DWM paints around rounded frameless
-// windows, so the pill reads as flat content on the taskbar.
-func HideDWMBorder(hwnd uintptr) {
-	color := uint32(dwmColorNone)
-	_, _, _ = procDwmSetWindowAttribute.Call(hwnd, dwmwaBorder,
-		uintptr(unsafe.Pointer(&color)), unsafe.Sizeof(color))
-}
-
 // SetDarkFrame hints DWM about the theme so backdrop tinting matches.
 func SetDarkFrame(hwnd uintptr, dark bool) {
 	v := int32(0)
@@ -279,47 +149,6 @@ func SetDarkFrame(hwnd uintptr, dark bool) {
 	}
 	_, _, _ = procDwmSetWindowAttribute.Call(hwnd, dwmwaDarkMode,
 		uintptr(unsafe.Pointer(&v)), unsafe.Sizeof(v))
-}
-
-// EnableAcrylic turns on the Win11 "transient window" (acrylic) system
-// backdrop and extends the frame so it shows through transparent web content.
-// Returns false when the OS rejects it (e.g. Windows 10).
-func EnableAcrylic(hwnd uintptr) bool {
-	v := int32(backdropAcrylic)
-	r, _, _ := procDwmSetWindowAttribute.Call(hwnd, dwmwaBackdrop,
-		uintptr(unsafe.Pointer(&v)), unsafe.Sizeof(v))
-	if r != 0 { // not S_OK
-		return false
-	}
-	margins := struct{ L, R, T, B int32 }{-1, -1, -1, -1}
-	_, _, _ = procDwmExtendFrameIntoClientArea.Call(hwnd, uintptr(unsafe.Pointer(&margins)))
-	return true
-}
-
-// SetBackdrop switches between the acrylic backdrop (expanded panel) and none
-// (collapsed pill, which paints an opaque taskbar-matched background instead).
-func SetBackdrop(hwnd uintptr, acrylic bool) {
-	v := int32(1) // DWMSBT_NONE
-	if acrylic {
-		v = backdropAcrylic
-	}
-	_, _, _ = procDwmSetWindowAttribute.Call(hwnd, dwmwaBackdrop,
-		uintptr(unsafe.Pointer(&v)), unsafe.Sizeof(v))
-}
-
-// SampleScreenColor reads the physical screen pixel at (x, y). Used to match
-// the pill background to the exact taskbar color under any theme/accent.
-func SampleScreenColor(x, y int) (r, g, b uint8, ok bool) {
-	dc, _, _ := procGetDC.Call(0)
-	if dc == 0 {
-		return 0, 0, 0, false
-	}
-	defer procReleaseDC.Call(0, dc)
-	c, _, _ := procGetPixel.Call(dc, uintptr(x), uintptr(y))
-	if c == 0xFFFFFFFF { // CLR_INVALID
-		return 0, 0, 0, false
-	}
-	return uint8(c), uint8(c >> 8), uint8(c >> 16), true
 }
 
 // SetBounds moves/resizes the window keeping it in the topmost band.
@@ -346,73 +175,11 @@ func Activate(hwnd uintptr) {
 
 // ---- geometry ------------------------------------------------------------------
 
-type appBarData struct {
-	cbSize           uint32
-	hWnd             uintptr
-	uCallbackMessage uint32
-	uEdge            uint32
-	rc               Rect
-	lParam           int64
-}
-
-// TaskbarRect returns the primary taskbar rectangle in physical pixels.
-func TaskbarRect() (Rect, bool) {
-	var abd appBarData
-	abd.cbSize = uint32(unsafe.Sizeof(abd))
-	r, _, _ := procSHAppBarMessage.Call(abmGetTaskbarPos, uintptr(unsafe.Pointer(&abd)))
-	if r == 0 {
-		return Rect{}, false
-	}
-	return abd.rc, true
-}
-
 // WorkArea returns the primary monitor work area (desktop minus taskbar).
 func WorkArea() Rect {
 	var rc Rect
 	_, _, _ = procSystemParametersInfoW.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&rc)), 0)
 	return rc
-}
-
-// ---- subclassing -----------------------------------------------------------------
-
-// MsgHandler receives window messages before the library wndproc. Return
-// handled=true to swallow the message.
-type MsgHandler func(msg uint32, wparam, lparam uintptr) (handled bool, result uintptr)
-
-type subEntry struct {
-	prev    uintptr
-	handler MsgHandler
-}
-
-var (
-	subclassMap = map[uintptr]*subEntry{} // touched only on the UI thread
-	subclassCb  uintptr
-)
-
-// Subclass installs handler in front of the window's original wndproc.
-// Call from the UI thread only (messages arrive there too).
-func Subclass(hwnd uintptr, handler MsgHandler) {
-	if subclassCb == 0 {
-		subclassCb = syscall.NewCallback(func(h uintptr, msg uintptr, wp uintptr, lp uintptr) uintptr {
-			if e, ok := subclassMap[h]; ok {
-				if handled, res := e.handler(uint32(msg), wp, lp); handled {
-					return res
-				}
-				r, _, _ := procCallWindowProcW.Call(e.prev, h, msg, wp, lp)
-				return r
-			}
-			r, _, _ := procDefWindowProcW.Call(h, msg, wp, lp)
-			return r
-		})
-	}
-	prev, _, _ := procSetWindowLongPtrW.Call(hwnd, gwlpWndProc, subclassCb)
-	subclassMap[hwnd] = &subEntry{prev: prev, handler: handler}
-}
-
-// Unsubclass forgets a window's handler. Call it on WM_NCDESTROY so a future
-// window that reuses the HWND value doesn't hit a stale handler.
-func Unsubclass(hwnd uintptr) {
-	delete(subclassMap, hwnd)
 }
 
 // ---- taskbar integration -------------------------------------------------------------
@@ -527,142 +294,6 @@ func WindowRect(hwnd uintptr) Rect {
 	var rc Rect
 	_, _, _ = procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
 	return rc
-}
-
-// ---- input overlay -------------------------------------------------------------------
-//
-// WebView2 receives pointer input through the composition pipeline anchored
-// at its top-level window; parented into the Win11 XAML taskbar that pipeline
-// belongs to Explorer, so the embedded pill renders but never sees clicks.
-// Classic Win32 children DO get WM_* mouse input there, so a tiny invisible
-// (alpha=1) layered sibling sits exactly over the pill and relays the mouse.
-
-// Overlay mouse events.
-const (
-	OverlayDown = iota
-	OverlayHoverOn
-	OverlayHoverOff
-)
-
-var (
-	overlayClassRegistered bool
-	overlayCb              uintptr
-	overlayHandlers        = map[uintptr]func(int){} // UI thread only
-	overlayHovering        = map[uintptr]bool{}
-)
-
-// CreateInputOverlay creates the invisible input relay and parents it into
-// the taskbar. Must be called on the UI thread; onEvent fires there too.
-// The window is created parentless first: CreateWindowEx refuses WS_CHILD
-// with a foreign-process parent, but SetParent afterwards is allowed.
-func CreateInputOverlay(parent uintptr, onEvent func(int)) (uintptr, error) {
-	const (
-		wmMouseMove   = 0x0200
-		wmLButtonDown = 0x0201
-		wmMouseLeave  = 0x02A3
-		wmSetCursor   = 0x0020
-		wmNCDestroy   = 0x0082
-		tmeLeave      = 0x0002
-		lwaAlpha      = 0x0002
-		wsExLayered   = 0x00080000
-		idcHand       = 32649
-	)
-	if overlayCb == 0 {
-		overlayCb = syscall.NewCallback(func(h uintptr, msg uintptr, wp uintptr, lp uintptr) uintptr {
-			handler := overlayHandlers[h]
-			switch uint32(msg) {
-			case wmLButtonDown:
-				if handler != nil {
-					handler(OverlayDown)
-				}
-				return 0
-			case wmMouseMove:
-				if handler != nil && !overlayHovering[h] {
-					overlayHovering[h] = true
-					var tme struct {
-						CbSize      uint32
-						DwFlags     uint32
-						HwndTrack   uintptr
-						DwHoverTime uint32
-					}
-					tme.CbSize = uint32(unsafe.Sizeof(tme))
-					tme.DwFlags = tmeLeave
-					tme.HwndTrack = h
-					_, _, _ = procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
-					handler(OverlayHoverOn)
-				}
-				return 0
-			case wmMouseLeave:
-				overlayHovering[h] = false
-				if handler != nil {
-					handler(OverlayHoverOff)
-				}
-				return 0
-			case wmSetCursor:
-				cur, _, _ := procLoadCursorW.Call(0, idcHand)
-				_, _, _ = procSetCursor.Call(cur)
-				return 1
-			case wmNCDestroy:
-				delete(overlayHandlers, h)
-				delete(overlayHovering, h)
-			}
-			r, _, _ := procDefWindowProcW.Call(h, msg, wp, lp)
-			return r
-		})
-	}
-	hinst, _, _ := procGetModuleHandleW.Call(0)
-	clsName, _ := windows.UTF16PtrFromString("ClaudeUsageInput")
-	if !overlayClassRegistered {
-		var wc struct {
-			CbSize        uint32
-			Style         uint32
-			LpfnWndProc   uintptr
-			CbClsExtra    int32
-			CbWndExtra    int32
-			HInstance     uintptr
-			HIcon         uintptr
-			HCursor       uintptr
-			HbrBackground uintptr
-			LpszMenuName  *uint16
-			LpszClassName *uint16
-			HIconSm       uintptr
-		}
-		wc.CbSize = uint32(unsafe.Sizeof(wc))
-		wc.LpfnWndProc = overlayCb
-		wc.HInstance = hinst
-		wc.LpszClassName = clsName
-		if r, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
-			return 0, errors.New("RegisterClassEx: " + err.Error())
-		}
-		overlayClassRegistered = true
-	}
-	h, _, err := procCreateWindowExW.Call(
-		wsExLayered,
-		uintptr(unsafe.Pointer(clsName)), 0,
-		uintptr(uint32(wsPopup)),
-		0, 0, 10, 10,
-		0, 0, hinst, 0)
-	if h == 0 {
-		return 0, errors.New("CreateWindowEx: " + err.Error())
-	}
-	if err := AttachToTaskbar(h, parent); err != nil {
-		// An orphaned overlay would sit invisible at the screen's corner,
-		// still eating clicks there.
-		_, _, _ = procDestroyWindow.Call(h)
-		return 0, err
-	}
-	// Alpha 1/255: imperceptible but still hit-testable (alpha 0 would be
-	// click-through).
-	_, _, _ = procSetLayeredWindowAttributes.Call(h, 0, 1, lwaAlpha)
-	overlayHandlers[h] = onEvent
-	return h, nil
-}
-
-// DestroyOverlay tears the relay down (no-op for 0).
-func DestroyOverlay(hwnd uintptr) {
-	if hwnd != 0 {
-		_, _, _ = procDestroyWindow.Call(hwnd)
-	}
 }
 
 // ---- shell / registry helpers ------------------------------------------------------
